@@ -2,7 +2,7 @@ import logging
 
 from aiogram import Router, F
 from aiogram.filters import CommandStart, Command
-from aiogram.types import Message
+from aiogram.types import Message, PreCheckoutQuery, LabeledPrice
 
 from app import config
 from app.db.database import Database
@@ -26,7 +26,7 @@ def _make_link(secret: str) -> str:
 
 def _format_date(dt) -> str:
     if dt is None:
-        return "бессрочно"
+        return "—"
     s = dt if isinstance(dt, str) else str(dt)
     return s[:10]
 
@@ -35,32 +35,40 @@ def _kb(message: Message):
     return user_menu(message.from_user.id)
 
 
+async def _send_invoice(message: Message) -> None:
+    """Send a Telegram Stars invoice for proxy subscription."""
+    await message.answer_invoice(
+        title="Подписка на прокси",
+        description="30 дней доступа к персональному прокси-серверу",
+        payload=f"sub_{message.from_user.id}",
+        currency="XTR",
+        prices=[LabeledPrice(label="Подписка 30 дней", amount=config.SUBSCRIPTION_PRICE_STARS)],
+    )
+
+
+# ── /start ───────────────────────────────────────────────
+
+
 @router.message(CommandStart())
 async def cmd_start(message: Message, db: Database) -> None:
     user = await db.get_user_by_telegram_id(message.from_user.id)
 
     if user is None:
-        # New user — 30-day subscription
+        # New user — create as pending, send invoice
         secret = generate_secret()
-        user = await db.create_user(
+        await db.create_pending_user(
             telegram_id=message.from_user.id,
             secret=secret,
-            days=30,
             telegram_username=message.from_user.username,
             telegram_first_name=message.from_user.first_name,
         )
-        await regenerate_proxy_config(db)
-        await reload_proxy()
+        await message.answer(texts.START_WELCOME, reply_markup=_kb(message))
+        await _send_invoice(message)
+        logger.info("New pending user: %s (%d)", message.from_user.username, message.from_user.id)
 
-        link = _make_link(user.secret)
-        expires = _format_date(user.expires_at)
-        await message.answer(
-            texts.WELCOME.format(
-                link=link, max_conns=config.MAX_CONNECTIONS_PER_USER, expires=expires
-            ),
-            reply_markup=_kb(message),
-        )
-        logger.info("New user registered: %s (%d)", user.display_name, user.telegram_id)
+    elif user.status == "pending":
+        await message.answer(texts.START_PENDING, reply_markup=_kb(message))
+        await _send_invoice(message)
 
     elif user.status == "active":
         link = _make_link(user.secret)
@@ -71,27 +79,66 @@ async def cmd_start(message: Message, db: Database) -> None:
         )
 
     elif user.status in ("revoked", "expired"):
-        await message.answer(texts.REVOKED_MESSAGE, reply_markup=_kb(message))
+        await message.answer(texts.EXPIRED_CAN_RENEW, reply_markup=_kb(message))
+        await _send_invoice(message)
 
     elif user.status == "deleted":
+        # Re-create as pending
         new_secret = generate_secret()
-        await db.reactivate_user(user.id, new_secret, days=30)
-        user = await db.get_user_by_telegram_id(message.from_user.id)
-        await regenerate_proxy_config(db)
-        await reload_proxy()
-
-        link = _make_link(new_secret)
-        expires = _format_date(user.expires_at)
-        await message.answer(
-            texts.DELETED_WELCOME_BACK.format(
-                link=link, max_conns=config.MAX_CONNECTIONS_PER_USER, expires=expires
-            ),
-            reply_markup=_kb(message),
-        )
-        logger.info("User reactivated: %s (%d)", user.display_name, user.telegram_id)
+        await db.reactivate_user(user.id, new_secret, days=0)
+        await db.update_user_status(user.id, "pending")
+        await message.answer(texts.START_WELCOME, reply_markup=_kb(message))
+        await _send_invoice(message)
 
 
-# ── Button handlers (reply keyboard text) ────────────────
+# ── Payment handlers ─────────────────────────────────────
+
+
+@router.pre_checkout_query()
+async def on_pre_checkout(query: PreCheckoutQuery) -> None:
+    await query.answer(ok=True)
+
+
+@router.message(F.successful_payment)
+async def on_successful_payment(message: Message, db: Database) -> None:
+    payment = message.successful_payment
+    logger.info(
+        "Payment received: %s %s from user %d, payload=%s",
+        payment.total_amount, payment.currency,
+        message.from_user.id, payment.invoice_payload,
+    )
+
+    user = await db.get_user_by_telegram_id(message.from_user.id)
+    if not user:
+        logger.error("Payment from unknown user %d", message.from_user.id)
+        return
+
+    # Activate the user
+    if user.status == "active":
+        # Already active — extend by 30 days
+        await db.set_subscription(user.id, days=30)
+    else:
+        # Pending/revoked/expired — activate with 30 days
+        await db.activate_user(user.id, days=30)
+
+    await regenerate_proxy_config(db)
+    await reload_proxy()
+
+    # Re-fetch to get updated expires_at
+    user = await db.get_user_by_telegram_id(message.from_user.id)
+    link = _make_link(user.secret)
+    expires = _format_date(user.expires_at)
+
+    await message.answer(
+        texts.PAYMENT_SUCCESS.format(
+            link=link, expires=expires, max_conns=config.MAX_CONNECTIONS_PER_USER
+        ),
+        reply_markup=_kb(message),
+    )
+    logger.info("User activated after payment: %s (%d)", user.display_name, user.telegram_id)
+
+
+# ── Button handlers ──────────────────────────────────────
 
 
 @router.message(F.text == BTN_MY_PROXY)
@@ -103,7 +150,10 @@ async def cmd_myproxy(message: Message, db: Database) -> None:
         await message.answer(texts.MY_PROXY_NO_KEY)
         return
 
-    if user.status == "active":
+    if user.status == "pending":
+        await message.answer(texts.START_PENDING)
+        await _send_invoice(message)
+    elif user.status == "active":
         link = _make_link(user.secret)
         expires = _format_date(user.expires_at)
         await message.answer(
@@ -112,7 +162,8 @@ async def cmd_myproxy(message: Message, db: Database) -> None:
             )
         )
     elif user.status == "expired":
-        await message.answer(texts.EXPIRED_MESSAGE)
+        await message.answer(texts.EXPIRED_CAN_RENEW)
+        await _send_invoice(message)
     elif user.status == "revoked":
         await message.answer(texts.REVOKED_MESSAGE)
 
@@ -124,7 +175,9 @@ async def btn_status(message: Message, db: Database) -> None:
         await message.answer(texts.MY_PROXY_NO_KEY)
         return
 
-    if user.status == "active":
+    if user.status == "pending":
+        status_text = texts.STATUS_PENDING
+    elif user.status == "active":
         status_text = texts.STATUS_ACTIVE
     elif user.status == "expired":
         status_text = texts.STATUS_EXPIRED

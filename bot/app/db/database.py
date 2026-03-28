@@ -102,6 +102,34 @@ class Database:
         await self._db.commit()
         return await self.get_user_by_id(cursor.lastrowid)
 
+    async def create_pending_user(
+        self,
+        telegram_id: int,
+        secret: str,
+        telegram_username: Optional[str] = None,
+        telegram_first_name: Optional[str] = None,
+    ) -> User:
+        """Create a user with status 'pending' (awaiting payment). No expires_at yet."""
+        cursor = await self._db.execute(
+            """INSERT INTO users (telegram_id, telegram_username, telegram_first_name, secret, status)
+               VALUES (?, ?, ?, ?, 'pending')""",
+            (telegram_id, telegram_username, telegram_first_name, secret),
+        )
+        await self._db.commit()
+        return await self.get_user_by_id(cursor.lastrowid)
+
+    async def activate_user(self, user_id: int, days: int = 30) -> None:
+        """Activate a pending user after payment."""
+        now = datetime.utcnow().isoformat()
+        expires_at = (datetime.utcnow() + timedelta(days=days)).isoformat()
+        await self._db.execute(
+            """UPDATE users SET status = 'active', expires_at = ?,
+               revoked_at = NULL, revoke_reason = NULL, updated_at = ?
+               WHERE id = ?""",
+            (expires_at, now, user_id),
+        )
+        await self._db.commit()
+
     async def get_user_by_id(self, user_id: int) -> Optional[User]:
         async with self._db.execute(
             "SELECT * FROM users WHERE id = ?", (user_id,)

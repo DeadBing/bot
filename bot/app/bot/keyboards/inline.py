@@ -30,6 +30,8 @@ def admin_user_list(
     for user in users:
         if user.status == "active":
             emoji = "🟢"
+        elif user.status == "pending":
+            emoji = "🔵"
         elif user.status == "expired":
             emoji = "🟡"
         else:
@@ -41,6 +43,10 @@ def admin_user_list(
         if user.status == "active":
             action = InlineKeyboardButton(
                 text="❌", callback_data=f"admin:revoke:{user.telegram_id}"
+            )
+        elif user.status == "pending":
+            action = InlineKeyboardButton(
+                text="🎁", callback_data=f"admin:trial:{user.telegram_id}"
             )
         else:
             action = InlineKeyboardButton(
@@ -89,10 +95,10 @@ def admin_user_detail(telegram_id: int, status: str) -> InlineKeyboardMarkup:
                 text="❌ Заблокировать", callback_data=f"admin:revoke:{telegram_id}"
             ),
         ])
-    elif status in ("revoked", "expired"):
+    elif status in ("revoked", "expired", "pending"):
         rows.append([
             InlineKeyboardButton(
-                text="✅ Восстановить", callback_data=f"admin:restore:{telegram_id}"
+                text="✅ Восстановить (30 дней)", callback_data=f"admin:restore:{telegram_id}"
             ),
         ])
 

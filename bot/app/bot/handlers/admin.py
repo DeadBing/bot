@@ -68,11 +68,12 @@ async def cb_stats(callback: CallbackQuery, db: Database) -> None:
 
     total = await db.count_users()
     active = await db.count_users("active")
+    pending = await db.count_users("pending")
     revoked = await db.count_users("revoked")
     expired = await db.count_users("expired")
 
     text = texts.ADMIN_STATS.format(
-        total=total, active=active, revoked=revoked, expired=expired
+        total=total, active=active, pending=pending, revoked=revoked, expired=expired
     )
 
     back_kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -262,7 +263,7 @@ async def cb_restore(callback: CallbackQuery, db: Database) -> None:
     if not user:
         await callback.answer(texts.ADMIN_USER_NOT_FOUND, show_alert=True)
         return
-    if user.status not in ("revoked", "expired"):
+    if user.status not in ("revoked", "expired", "pending"):
         await callback.answer(texts.ADMIN_USER_NOT_REVOKED, show_alert=True)
         return
 
@@ -338,6 +339,8 @@ async def _show_user_info(callback: CallbackQuery, db: Database, tg_id: int) -> 
 
     if user.status == "active":
         status_line = "🟢 активен"
+    elif user.status == "pending":
+        status_line = "🔵 ожидает оплаты"
     elif user.status == "expired":
         status_line = "🟡 истёк"
     else:
