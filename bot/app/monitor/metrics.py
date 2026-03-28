@@ -1,23 +1,22 @@
 import asyncio
 import logging
 import re
-from typing import Optional
+import shutil
 
 logger = logging.getLogger(__name__)
 
-# mtprotoproxy exposes stats at its stats port.
-# We parse the output to get per-user connection counts.
-# If the proxy doesn't expose per-user metrics natively,
-# we fall back to parsing `ss` output to count connections to the proxy port.
+_ss_warned = False
 
 
 async def get_connections_via_ss(proxy_port: int) -> dict[str, int]:
-    """Count established TCP connections to the proxy port using ss.
+    """Count established TCP connections to the proxy port using ss."""
+    global _ss_warned
+    if not shutil.which("ss"):
+        if not _ss_warned:
+            logger.warning("ss not found, skipping connection counting via ss")
+            _ss_warned = True
+        return {}
 
-    Returns a dict mapping remote IP:port pairs, but since we can't
-    determine which secret a connection uses from ss alone, this
-    returns total connection count as {"_total": count}.
-    """
     try:
         proc = await asyncio.create_subprocess_exec(
             "ss", "-tn", "state", "established",
@@ -27,47 +26,33 @@ async def get_connections_via_ss(proxy_port: int) -> dict[str, int]:
         )
         stdout, stderr = await proc.communicate()
         if proc.returncode != 0:
-            logger.warning("ss command failed: %s", stderr.decode().strip())
             return {}
 
         lines = stdout.decode().strip().split("\n")
-        # Skip header line
         count = max(0, len(lines) - 1)
         return {"_total": count}
     except Exception:
-        logger.exception("Error running ss")
         return {}
 
 
 async def get_connections_via_docker_logs(
     container_name: str,
 ) -> dict[str, int]:
-    """Parse recent mtprotoproxy docker logs for per-user connection info.
-
-    mtprotoproxy logs connections like:
-      user u_123456 connected (N connections)
-
-    Returns dict mapping proxy_name -> current connection count.
-    """
+    """Parse recent mtprotoproxy docker logs for per-user connection info."""
     try:
         proc = await asyncio.create_subprocess_exec(
-            "docker", "logs", "--tail", "200", container_name,
+            "docker", "logs", "--tail", "500", container_name,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
         stdout, stderr = await proc.communicate()
 
-        # mtprotoproxy writes to stderr
         output = stderr.decode() + stdout.decode()
-
-        # Track connections by parsing log output
-        # This is a best-effort approach; real counts come from USER_MAX_TCP_CONNS
         user_connections: dict[str, int] = {}
 
-        # Pattern for connection events (varies by mtprotoproxy version)
         for line in output.split("\n"):
-            # Look for patterns like "user1 connected" / "user1 disconnected"
-            conn_match = re.search(r"(\w+) (connected|disconnected)", line)
+            # alexbers/mtprotoproxy logs: "u_12345 connected from 1.2.3.4"
+            conn_match = re.search(r"(u_\d+)\s+(connected|disconnected)", line)
             if conn_match:
                 user = conn_match.group(1)
                 action = conn_match.group(2)
@@ -85,14 +70,9 @@ async def get_connections_via_docker_logs(
 async def get_user_connection_counts(
     proxy_port: int, container_name: str
 ) -> dict[str, int]:
-    """Get per-user connection counts using available methods.
-
-    Tries docker logs first (per-user data), falls back to ss (total only).
-    """
-    # Try docker logs for per-user info
+    """Get per-user connection counts. Tries docker logs first, then ss."""
     per_user = await get_connections_via_docker_logs(container_name)
     if per_user:
         return per_user
 
-    # Fallback: total connections via ss
     return await get_connections_via_ss(proxy_port)

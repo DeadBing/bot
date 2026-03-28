@@ -1,7 +1,7 @@
 import aiosqlite
 import logging
 from typing import Optional
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from app.db.models import User, AbuseEvent
 
@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS users (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     revoked_at TIMESTAMP,
-    revoke_reason TEXT
+    revoke_reason TEXT,
+    expires_at TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS abuse_events (
@@ -34,6 +35,11 @@ CREATE INDEX IF NOT EXISTS idx_users_secret ON users(secret);
 CREATE INDEX IF NOT EXISTS idx_abuse_events_user_id ON abuse_events(user_id);
 """
 
+MIGRATIONS = [
+    # Add expires_at column if missing (safe to re-run)
+    "ALTER TABLE users ADD COLUMN expires_at TIMESTAMP",
+]
+
 
 def _row_to_user(row: aiosqlite.Row) -> User:
     return User(
@@ -47,6 +53,7 @@ def _row_to_user(row: aiosqlite.Row) -> User:
         updated_at=row[7],
         revoked_at=row[8],
         revoke_reason=row[9],
+        expires_at=row[10] if len(row) > 10 else None,
     )
 
 
@@ -61,6 +68,15 @@ class Database:
         await self._db.execute("PRAGMA foreign_keys=ON")
         await self._db.executescript(SCHEMA)
         await self._db.commit()
+
+        # Run migrations (ignore errors for already-applied ones)
+        for migration in MIGRATIONS:
+            try:
+                await self._db.execute(migration)
+                await self._db.commit()
+            except Exception:
+                pass  # Column already exists
+
         logger.info("Database initialized at %s", self._db_path)
 
     async def close(self) -> None:
@@ -73,13 +89,15 @@ class Database:
         self,
         telegram_id: int,
         secret: str,
+        days: int = 30,
         telegram_username: Optional[str] = None,
         telegram_first_name: Optional[str] = None,
     ) -> User:
+        expires_at = (datetime.utcnow() + timedelta(days=days)).isoformat()
         cursor = await self._db.execute(
-            """INSERT INTO users (telegram_id, telegram_username, telegram_first_name, secret)
-               VALUES (?, ?, ?, ?)""",
-            (telegram_id, telegram_username, telegram_first_name, secret),
+            """INSERT INTO users (telegram_id, telegram_username, telegram_first_name, secret, expires_at)
+               VALUES (?, ?, ?, ?, ?)""",
+            (telegram_id, telegram_username, telegram_first_name, secret, expires_at),
         )
         await self._db.commit()
         return await self.get_user_by_id(cursor.lastrowid)
@@ -99,7 +117,6 @@ class Database:
             return _row_to_user(row) if row else None
 
     async def get_user_by_proxy_name(self, proxy_name: str) -> Optional[User]:
-        # proxy_name format: u_<telegram_id>
         try:
             telegram_id = int(proxy_name.split("_", 1)[1])
         except (IndexError, ValueError):
@@ -139,7 +156,7 @@ class Database:
         self, user_id: int, status: str, reason: Optional[str] = None
     ) -> None:
         now = datetime.utcnow().isoformat()
-        if status == "revoked":
+        if status in ("revoked", "expired"):
             await self._db.execute(
                 """UPDATE users SET status = ?, revoked_at = ?, revoke_reason = ?, updated_at = ?
                    WHERE id = ?""",
@@ -152,14 +169,38 @@ class Database:
             )
         await self._db.commit()
 
-    async def reactivate_user(self, user_id: int, new_secret: str) -> None:
+    async def reactivate_user(
+        self, user_id: int, new_secret: str, days: int = 30
+    ) -> None:
         now = datetime.utcnow().isoformat()
+        expires_at = (datetime.utcnow() + timedelta(days=days)).isoformat()
         await self._db.execute(
             """UPDATE users SET status = 'active', secret = ?, revoked_at = NULL,
-               revoke_reason = NULL, updated_at = ? WHERE id = ?""",
-            (new_secret, now, user_id),
+               revoke_reason = NULL, updated_at = ?, expires_at = ? WHERE id = ?""",
+            (new_secret, now, expires_at, user_id),
         )
         await self._db.commit()
+
+    async def set_subscription(self, user_id: int, days: int) -> None:
+        """Set or extend subscription by N days from now."""
+        now = datetime.utcnow().isoformat()
+        expires_at = (datetime.utcnow() + timedelta(days=days)).isoformat()
+        await self._db.execute(
+            """UPDATE users SET expires_at = ?, updated_at = ? WHERE id = ?""",
+            (expires_at, now, user_id),
+        )
+        await self._db.commit()
+
+    async def get_expired_active_users(self) -> list[User]:
+        """Get users whose status is 'active' but expires_at is in the past."""
+        now = datetime.utcnow().isoformat()
+        async with self._db.execute(
+            """SELECT * FROM users
+               WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at < ?""",
+            (now,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [_row_to_user(r) for r in rows]
 
     async def delete_user(self, user_id: int) -> None:
         await self.update_user_status(user_id, "deleted", reason="admin")

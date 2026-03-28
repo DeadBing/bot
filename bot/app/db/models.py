@@ -10,11 +10,12 @@ class User:
     telegram_username: Optional[str]
     telegram_first_name: Optional[str]
     secret: str
-    status: str  # active / revoked / deleted
+    status: str  # active / revoked / expired / deleted
     created_at: datetime
     updated_at: datetime
     revoked_at: Optional[datetime]
     revoke_reason: Optional[str]
+    expires_at: Optional[datetime]
 
     @property
     def proxy_name(self) -> str:
@@ -27,6 +28,15 @@ class User:
         if self.telegram_first_name:
             return self.telegram_first_name
         return str(self.telegram_id)
+
+    @property
+    def is_expired(self) -> bool:
+        if not self.expires_at:
+            return False
+        exp = self.expires_at
+        if isinstance(exp, str):
+            exp = datetime.fromisoformat(exp)
+        return datetime.utcnow() > exp
 
 
 @dataclass
