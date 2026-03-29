@@ -7,7 +7,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /opt/mtprotoproxy
 
 RUN git clone https://github.com/alexbers/mtprotoproxy.git . \
-    && rm -f config.py
+    && rm -f config.py \
+    && pip install --no-cache-dir cryptography
 
 # Config will be mounted via volume at /opt/mtprotoproxy/config/config.py
 # We symlink it so mtprotoproxy can find it
